@@ -766,7 +766,9 @@ async def scrape_dest_number(update: Update, context: ContextTypes.DEFAULT_TYPE)
         parse_mode=ParseMode.MARKDOWN,
     )
     user_id = context.user_data.get("scrape_user_id", str(update.effective_user.id))
-    task = asyncio.create_task(run_scrape(update, context, dest))
+    task = asyncio.create_task(run_scrape(
+        context.bot, user_id, channel_id, start_id, end_id, dest
+    ))
     scrape_tasks_by_user = context.application.bot_data.setdefault("scrape_tasks_by_user", {})
     scrape_tasks_by_user[user_id] = task
     task.add_done_callback(lambda t: scrape_tasks_by_user.pop(user_id, None))
@@ -926,21 +928,15 @@ async def _cleanup_image(image_path: Optional[str]):
             print(f"      ⚠️  Could not delete temp image {image_path}: {e}")
 
 
-async def run_scrape(update: Update, context: ContextTypes.DEFAULT_TYPE, dest_chat_id):
+async def run_scrape(bot, user_id: str, channel_id: int,
+                     start_id: int, end_id: int, dest_chat_id):
     """
     Streaming scrape with guaranteed image-before-poll ordering.
 
-    When a poll is encountered, we look back at the previous message in the
-    sorted batch. If it was an image, we download and send it first, then
-    send the poll as a reply to that image. The image message is then marked
-    as already-sent so the normal image-handling path skips it.
+    All parameters are plain values snapshotted before the conversation ends —
+    no reliance on context.user_data which PTB can clear at any time.
     """
-    user_id    = context.user_data["scrape_user_id"]
-    channel_id = context.user_data["channel_id"]
-    start_id   = context.user_data["start_id"]
-    end_id     = context.user_data["end_id"]
-
-    await context.bot.send_message(
+    await bot.send_message(
         chat_id=dest_chat_id,
         text="⏳ Scraping started… quizzes will appear here as they are processed."
     )
@@ -949,14 +945,14 @@ async def run_scrape(update: Update, context: ContextTypes.DEFAULT_TYPE, dest_ch
     try:
         client = await get_client(user_id)
         if not await client.is_user_authorized():
-            await context.bot.send_message(chat_id=dest_chat_id, text="❌ Session expired. /login again.")
+            await bot.send_message(chat_id=dest_chat_id, text="❌ Session expired. /login again.")
             await client.disconnect()
             return
 
         try:
             entity = await client.get_entity(channel_id)
         except Exception as e:
-            await context.bot.send_message(
+            await bot.send_message(
                 chat_id=dest_chat_id,
                 text=f"❌ Could not access channel: {e}\nMake sure you are a member."
             )
@@ -981,7 +977,7 @@ async def run_scrape(update: Update, context: ContextTypes.DEFAULT_TYPE, dest_ch
         already_done_n = 0
 
         try:
-            await context.bot.send_message(
+            await bot.send_message(
                 chat_id    = dest_chat_id,
                 text       = (
                     f"📚 *Quiz Export — {escape_md(title)}*\n"
@@ -992,12 +988,17 @@ async def run_scrape(update: Update, context: ContextTypes.DEFAULT_TYPE, dest_ch
         except Exception as e:
             print(f"  ⚠️  Header send failed: {e}")
 
-        print(f"  📦  Fetching {len(msg_ids)} messages in one shot...")
-        messages = await client.get_messages(entity, ids=msg_ids)
-        messages = sorted(
-            [m for m in messages if m is not None],
-            key=lambda m: m.id
-        )
+        # Telethon chunks large ID lists internally (100 per MTProto call).
+        # We fetch in explicit 100-ID batches so nothing is silently dropped.
+        FETCH_BATCH = 100
+        all_messages = []
+        for batch_start in range(0, len(msg_ids), FETCH_BATCH):
+            batch = msg_ids[batch_start:batch_start + FETCH_BATCH]
+            print(f"  📦  Fetching msgs {batch[0]}–{batch[-1]} ({len(batch)} IDs)...")
+            fetched = await client.get_messages(entity, ids=batch)
+            all_messages.extend(m for m in fetched if m is not None)
+
+        messages = sorted(all_messages, key=lambda m: m.id)
         print(f"  ✅  Got {len(messages)} messages — processing...")
 
         # Track which message IDs have already been sent as part of a
@@ -1005,164 +1006,155 @@ async def run_scrape(update: Update, context: ContextTypes.DEFAULT_TYPE, dest_ch
         sent_as_image_for_poll: set[int] = set()
 
         for i, message in enumerate(messages):
-                total_fetched += 1
+            total_fetched += 1
 
-                # ── Plain text-only messages ──────────────────────────────
-                if not message.media and message.text and message.text.strip():
-                    text_counter += 1
-                    text = clean_text(message.text.strip())
-                    print(f"  📝  Text msg #{message.id}: \"{text[:60]}\"")
-                    chunks = [text[j:j+4000] for j in range(0, len(text), 4000)]
-                    for chunk in chunks:
-                        try:
-                            await context.bot.send_message(chat_id=dest_chat_id, text=chunk)
-                        except Exception as e:
-                            print(f"  ❌  Text msg #{message.id} failed: {e}")
-                        await asyncio.sleep(SEND_DELAY)
+            # ── Plain text-only messages ──────────────────────────────
+            if not message.media and message.text and message.text.strip():
+                text_counter += 1
+                text = clean_text(message.text.strip())
+                print(f"  📝  Text msg #{message.id}: \"{text[:60]}\"")
+                chunks = [text[j:j+4000] for j in range(0, len(text), 4000)]
+                for chunk in chunks:
+                    try:
+                        await bot.send_message(chat_id=dest_chat_id, text=chunk)
+                    except Exception as e:
+                        print(f"  ❌  Text msg #{message.id} failed: {e}")
+                    await asyncio.sleep(SEND_DELAY)
+                continue
+
+            # ── Poll / quiz messages ──────────────────────────────────
+            if isinstance(message.media, MessageMediaPoll):
+                poll_caption = message.text or ""
+                poll_data    = parse_poll(message, caption=poll_caption)
+                if poll_data is None:
                     continue
 
-                # ── Poll / quiz messages ──────────────────────────────────
-                if isinstance(message.media, MessageMediaPoll):
-                    poll_caption = message.text or ""
-                    poll_data    = parse_poll(message, caption=poll_caption)
-                    if poll_data is None:
-                        continue
-
-                    # Reveal correct answer
-                    if is_closed(message.media):
-                        kind = "quiz" if poll_data["is_quiz"] else "poll"
-                        print(f"  🔒  Closed {kind} — reading Final Results: \"{poll_data['question'][:50]}\"")
-                        poll_data = read_closed_results(message, poll_data)
-                        already_done_n += 1
-                    elif is_unattempted(message.media):
-                        if AUTO_VOTE:
-                            poll_data = await auto_vote_and_reveal(
-                                client, entity, message, poll_data
-                            )
-                            if poll_data["auto_voted"]:
-                                auto_voted_n += 1
-                        else:
-                            kind = "quiz" if poll_data["is_quiz"] else "poll"
-                            print(f"  ➖  Skipped unattempted {kind} (auto-vote OFF)")
-                    else:
-                        already_done_n += 1
-                        print(f"  ✔  Already answered: \"{poll_data['question'][:52]}\"")
-
-                    # ── Look back: was the immediately preceding message an image? ──
-                    reply_to_id  = None
-                    image_path   = None
-                    image_caption = ""
-
-                    if i > 0:
-                        prev = messages[i - 1]
-                        if _is_image_message(prev):
-                            print(f"      🖼️  Preceding message {prev.id} is an image — sending it first")
-                            image_path    = await download_image(client, prev, prev.id)
-                            image_caption = (prev.text or "").strip()
-                            if image_path:
-                                try:
-                                    with open(image_path, "rb") as f:
-                                        sent_photo = await context.bot.send_photo(
-                                            chat_id    = dest_chat_id,
-                                            photo      = f,
-                                            caption    = image_caption[:1024] if image_caption else None,
-                                            parse_mode = None,
-                                        )
-                                    reply_to_id = sent_photo.message_id
-                                    sent_as_image_for_poll.add(prev.id)
-                                    await asyncio.sleep(SEND_DELAY)
-                                except Exception as e:
-                                    print(f"  ❌  Image send failed for msg {prev.id}: {e}")
-                                finally:
-                                    await _cleanup_image(image_path)
-                                    image_path = None
-
-                    poll_data["image_path"]    = None   # image already sent above
-                    poll_data["image_caption"] = image_caption
-
-                    # ── STREAM: send this quiz immediately ────────────────
-                    quiz_counter += 1
-                    try:
-                        await recreate_quiz_poll(
-                            context.bot, poll_data, dest_chat_id, quiz_counter,
-                            reply_to_id=reply_to_id
+                # Reveal correct answer
+                if is_closed(message.media):
+                    kind = "quiz" if poll_data["is_quiz"] else "poll"
+                    print(f"  🔒  Closed {kind} — reading Final Results: \"{poll_data['question'][:50]}\"")
+                    poll_data = read_closed_results(message, poll_data)
+                    already_done_n += 1
+                elif is_unattempted(message.media):
+                    if AUTO_VOTE:
+                        poll_data = await auto_vote_and_reveal(
+                            client, entity, message, poll_data
                         )
-                    except Exception as e:
-                        print(f"  ⚠️  Failed to send quiz #{quiz_counter}: {e}")
-                        try:
-                            plain = (
-                                f"Quiz #{quiz_counter}\nQ: {poll_data['question']}\n"
-                                + "\n".join(
-                                    f"  {ans['index']+1}. {ans['text']}"
-                                    + (" ✅" if ans["index"] == poll_data.get("correct_answer_index") else " ❌")
-                                    for ans in poll_data["answers"]
-                                )
-                            )
-                            if poll_data.get("explanation"):
-                                plain += f"\n\n💡 {poll_data['explanation']}"
-                            await context.bot.send_message(chat_id=dest_chat_id, text=plain)
-                        except Exception as e2:
-                            print(f"  ❌  Fallback also failed for #{quiz_counter}: {e2}")
+                        if poll_data["auto_voted"]:
+                            auto_voted_n += 1
+                    else:
+                        kind = "quiz" if poll_data["is_quiz"] else "poll"
+                        print(f"  ➖  Skipped unattempted {kind} (auto-vote OFF)")
+                else:
+                    already_done_n += 1
+                    print(f"  ✔  Already answered: \"{poll_data['question'][:52]}\"")
 
+                # ── Look back: was the immediately preceding message an image? ──
+                reply_to_id   = None
+                image_caption = ""
+
+                if i > 0:
+                    prev = messages[i - 1]
+                    if _is_image_message(prev):
+                        print(f"      🖼️  Preceding message {prev.id} is an image — sending it first")
+                        image_path    = await download_image(client, prev, prev.id)
+                        image_caption = (prev.text or "").strip()
+                        if image_path:
+                            try:
+                                with open(image_path, "rb") as f:
+                                    sent_photo = await bot.send_photo(
+                                        chat_id    = dest_chat_id,
+                                        photo      = f,
+                                        caption    = image_caption[:1024] if image_caption else None,
+                                        parse_mode = None,
+                                    )
+                                reply_to_id = sent_photo.message_id
+                                sent_as_image_for_poll.add(prev.id)
+                                await asyncio.sleep(SEND_DELAY)
+                            except Exception as e:
+                                print(f"  ❌  Image send failed for msg {prev.id}: {e}")
+                            finally:
+                                await _cleanup_image(image_path)
+
+                poll_data["image_path"]    = None   # image already sent above
+                poll_data["image_caption"] = image_caption
+
+                # ── Send this quiz immediately ────────────────────────
+                quiz_counter += 1
+                try:
+                    await recreate_quiz_poll(
+                        bot, poll_data, dest_chat_id, quiz_counter,
+                        reply_to_id=reply_to_id
+                    )
+                except Exception as e:
+                    print(f"  ⚠️  Failed to send quiz #{quiz_counter}: {e}")
+                    try:
+                        plain = (
+                            f"Quiz #{quiz_counter}\nQ: {poll_data['question']}\n"
+                            + "\n".join(
+                                f"  {ans['index']+1}. {ans['text']}"
+                                + (" ✅" if ans["index"] == poll_data.get("correct_answer_index") else " ❌")
+                                for ans in poll_data["answers"]
+                            )
+                        )
+                        if poll_data.get("explanation"):
+                            plain += f"\n\n💡 {poll_data['explanation']}"
+                        await bot.send_message(chat_id=dest_chat_id, text=plain)
+                    except Exception as e2:
+                        print(f"  ❌  Fallback also failed for #{quiz_counter}: {e2}")
+
+                await asyncio.sleep(SEND_DELAY)
+                continue
+
+            # ── Image / document messages ─────────────────────────────
+            if isinstance(message.media, (MessageMediaPhoto, MessageMediaDocument)):
+                # Skip if already sent as the preceding image for a poll
+                if message.id in sent_as_image_for_poll:
+                    print(f"      ↩️  Msg {message.id} already sent as poll image — skipping")
+                    continue
+
+                doc      = getattr(message.media, "document", None)
+                mime     = getattr(doc, "mime_type", "") if doc else ""
+                is_image = _is_image_message(message)
+
+                if not is_image:
+                    print(f"  📄  Non-image doc at msg {message.id} (mime={mime or 'unknown'}) — sending notice")
+                    caption = (message.text or "").strip()
+                    label   = "📄 PDF" if "pdf" in mime else "📎 Document"
+                    note    = f"{label} (msg #{message.id})"
+                    if caption:
+                        note += f"\n{caption}"
+                    try:
+                        await bot.send_message(chat_id=dest_chat_id, text=note)
+                    except Exception as e:
+                        print(f"  ❌  Document notice failed: {e}")
                     await asyncio.sleep(SEND_DELAY)
                     continue
 
-                # ── Image / document messages ─────────────────────────────
-                if isinstance(message.media, (MessageMediaPhoto, MessageMediaDocument)):
-                    # Skip if this image was already sent as the preceding image for a poll
-                    if message.id in sent_as_image_for_poll:
-                        print(f"      ↩️  Msg {message.id} already sent as poll image — skipping")
-                        continue
-
-                    doc  = getattr(message.media, "document", None)
-                    mime = getattr(doc, "mime_type", "") if doc else ""
-                    is_image = _is_image_message(message)
-
-                    if not is_image:
-                        # PDF or other non-image doc — send a notice immediately
-                        print(f"  📄  Non-image doc at msg {message.id} (mime={mime or 'unknown'}) — sending notice")
-                        caption = (message.text or "").strip()
-                        label   = "📄 PDF" if "pdf" in mime else "📎 Document"
-                        note    = f"{label} (msg #{message.id})"
-                        if caption:
-                            note += f"\n{caption}"
-                        try:
-                            await context.bot.send_message(chat_id=dest_chat_id, text=note)
-                        except Exception as e:
-                            print(f"  ❌  Document notice failed: {e}")
-                        await asyncio.sleep(SEND_DELAY)
-                        continue
-
-                    # It's a standalone image (not followed by a poll in this batch,
-                    # or the next message isn't a poll). Check ahead to decide.
-                    next_is_poll = (
-                        i + 1 < len(messages)
-                        and isinstance(messages[i + 1].media, MessageMediaPoll)
-                    )
-                    if next_is_poll:
-                        # The poll handler will send this image first — skip here.
-                        print(f"      ⏭️  Msg {message.id} is image before a poll — deferring to poll handler")
-                        continue
-
-                    # Standalone image — send it now
-                    img_path = await download_image(client, message, message.id)
-                    if img_path:
-                        caption = (message.text or "").strip()
-                        try:
-                            with open(img_path, "rb") as f:
-                                await context.bot.send_photo(
-                                    chat_id    = dest_chat_id,
-                                    photo      = f,
-                                    caption    = caption[:1024] if caption else None,
-                                    parse_mode = None,
-                                )
-                            print(f"      🖼️  Sent standalone image from msg {message.id}")
-                        except Exception as e:
-                            print(f"  ❌  Standalone image send failed for msg {message.id}: {e}")
-                        finally:
-                            await _cleanup_image(img_path)
-                        await asyncio.sleep(SEND_DELAY)
+                # Defer to poll handler if the next message is a poll
+                if i + 1 < len(messages) and isinstance(messages[i + 1].media, MessageMediaPoll):
+                    print(f"      ⏭️  Msg {message.id} is image before a poll — deferring to poll handler")
                     continue
+
+                # Standalone image — send now
+                img_path = await download_image(client, message, message.id)
+                if img_path:
+                    caption = (message.text or "").strip()
+                    try:
+                        with open(img_path, "rb") as f:
+                            await bot.send_photo(
+                                chat_id    = dest_chat_id,
+                                photo      = f,
+                                caption    = caption[:1024] if caption else None,
+                                parse_mode = None,
+                            )
+                        print(f"      🖼️  Sent standalone image from msg {message.id}")
+                    except Exception as e:
+                        print(f"  ❌  Standalone image send failed for msg {message.id}: {e}")
+                    finally:
+                        await _cleanup_image(img_path)
+                    await asyncio.sleep(SEND_DELAY)
+                continue
 
 
 
@@ -1178,7 +1170,7 @@ async def run_scrape(update: Update, context: ContextTypes.DEFAULT_TYPE, dest_ch
         print(f"{'═'*58}\n")
 
         if quiz_counter == 0 and text_counter == 0:
-            await context.bot.send_message(
+            await bot.send_message(
                 chat_id=dest_chat_id,
                 text="⚠️ Nothing found in this message range."
             )
@@ -1192,13 +1184,13 @@ async def run_scrape(update: Update, context: ContextTypes.DEFAULT_TYPE, dest_ch
             f"🗳️ Auto\\-voted: `{auto_voted_n}`\n\n"
             f"📬 Sent to: `{escape_md(str(dest_chat_id))}`"
         )
-        await context.bot.send_message(
+        await bot.send_message(
             chat_id    = user_id,
             text       = done_text,
             parse_mode = ParseMode.MARKDOWN_V2,
         )
         if str(dest_chat_id) != str(user_id):
-            await context.bot.send_message(
+            await bot.send_message(
                 chat_id    = dest_chat_id,
                 text       = f"✅ *Done\\! {quiz_counter} quiz\\(es\\) and {text_counter} text message\\(s\\) delivered\\.*",
                 parse_mode = ParseMode.MARKDOWN_V2,
@@ -1207,7 +1199,7 @@ async def run_scrape(update: Update, context: ContextTypes.DEFAULT_TYPE, dest_ch
     except asyncio.CancelledError:
         print("  ⚠️  run_scrape cancelled by user or shutdown")
         try:
-            await context.bot.send_message(
+            await bot.send_message(
                 chat_id    = user_id,
                 text       = (
                     f"⛔ *Scrape stopped\\.*\n\n"
@@ -1223,11 +1215,11 @@ async def run_scrape(update: Update, context: ContextTypes.DEFAULT_TYPE, dest_ch
     except Exception as e:
         print(f"  ❌  run_scrape error: {e}")
         try:
-            await context.bot.send_message(chat_id=dest_chat_id, text=f"❌ Scrape error: {e}")
+            await bot.send_message(chat_id=dest_chat_id, text=f"❌ Scrape error: {e}")
         except Exception:
             pass
         try:
-            await context.bot.send_message(chat_id=user_id, text=f"❌ Scrape failed: {e}")
+            await bot.send_message(chat_id=user_id, text=f"❌ Scrape failed: {e}")
         except Exception:
             pass
 
